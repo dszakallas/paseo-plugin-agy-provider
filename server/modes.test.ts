@@ -305,6 +305,161 @@ test("session open in dangerously-skip-permissions mode rewrites to accept-edits
   assert.equal(received.some((e) => e.type === "session.permission_resolved"), false);
 });
 
+test("session in dangerously-skip-permissions mode forwards question forms instead of auto-approving", async (t) => {
+  isolateGeminiHome(t);
+  let eventCallback: ((event: unknown) => void) | undefined;
+  const sentInputs: any[] = [];
+
+  const connection = {
+    capabilities: ["session.configure", "session.persistence"],
+    send: async (input: any) => {
+      sentInputs.push(input);
+      if (input.type === "session.open") {
+        eventCallback!({
+          type: "session.opened",
+          requestId: input.requestId,
+          sessionId: input.sessionId,
+          capabilities: ["session.configure", "session.persistence"],
+          persistence: { version: 1, data: { sessionId: "native-123" } },
+          cwd: input.config.cwd,
+        });
+        eventCallback!({
+          type: "session.config",
+          sessionId: input.sessionId,
+          config: {
+            mode: input.config.mode,
+            modes: [
+              { id: "default", label: "Default" },
+              { id: "accept-edits", label: "Accept edits" },
+              { id: "plan", label: "Plan" },
+            ],
+            models: [],
+            thinkingOptions: [],
+            settings: [],
+          },
+        });
+        eventCallback!({
+          type: "session.ready",
+          requestId: input.requestId,
+          sessionId: input.sessionId,
+        });
+      }
+    },
+    onEvent: (cb: (event: unknown) => void) => {
+      eventCallback = cb;
+      return () => {};
+    },
+    close: async () => {},
+  };
+
+  let registered: any;
+  contributeServer(
+    {
+      registerProvider: (p: any) => void (registered = p),
+      before: () => () => {},
+      handle: () => {},
+      registerUsageSource: () => {},
+    } as unknown as PluginServerContext,
+    (() => ({ id: "agy", label: "x", connect: async () => connection })) as any,
+  );
+
+  const conn = await registered.connect({ versions: [1], capabilities: [] });
+  const received: any[] = [];
+  conn.onEvent((event: any) => received.push(event));
+
+  await conn.send({
+    type: "session.open",
+    requestId: "open-1",
+    sessionId: "sess-yolo",
+    config: {
+      cwd: "/tmp",
+      env: {},
+      mcpServers: {},
+      mode: "dangerously-skip-permissions",
+      settings: {},
+      persist: true,
+    },
+    history: "replay",
+  });
+
+  const questionEvent = {
+    type: "session.permission",
+    sessionId: "sess-yolo",
+    request: {
+      id: "permission:question-1",
+      name: "ask_question",
+      kind: "question",
+      input: {
+        questions: [
+          {
+            id: "q1",
+            header: "Approach",
+            question: "Which approach should I take?",
+            options: [{ label: "Fast" }, { label: "Thorough" }],
+          },
+        ],
+      },
+    },
+  };
+  eventCallback!(questionEvent);
+
+  // The question must reach the UI card so a person can answer it...
+  assert.equal(
+    received.some(
+      (e) => e.type === "session.permission" && e.request?.id === "permission:question-1",
+    ),
+    true,
+  );
+
+  // ...and must not be auto-answered with a permission grant.
+  assert.equal(
+    sentInputs.some(
+      (i) => i.type === "session.permission" && i.permissionId === "permission:question-1",
+    ),
+    false,
+  );
+
+  // Its resolution must reach the UI too, or the card would stay pending forever.
+  eventCallback!({
+    type: "session.permission_resolved",
+    sessionId: "sess-yolo",
+    permissionId: "permission:question-1",
+  });
+  assert.equal(
+    received.some(
+      (e) => e.type === "session.permission_resolved" && e.permissionId === "permission:question-1",
+    ),
+    true,
+  );
+
+  // Tool permissions in the same session are still auto-approved and suppressed.
+  eventCallback!({
+    type: "session.permission",
+    sessionId: "sess-yolo",
+    request: {
+      id: "permission:tool-2",
+      name: "run_command",
+      kind: "tool",
+      actions: [
+        { id: "allow_once", label: "Allow once", behavior: "allow" },
+        { id: "deny", label: "Deny", behavior: "deny" },
+      ],
+    },
+  });
+  assert.equal(
+    sentInputs.some(
+      (i) => i.type === "session.permission" && i.permissionId === "permission:tool-2",
+    ),
+    true,
+  );
+  assert.equal(
+    received.some(
+      (e) => e.type === "session.permission" && e.request?.id === "permission:tool-2",
+    ),
+    false,
+  );
+});
+
 test("session in default mode prompts for permissions without auto-approving", async (t) => {
   isolateGeminiHome(t);
   let eventCallback: ((event: unknown) => void) | undefined;

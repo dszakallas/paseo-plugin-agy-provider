@@ -117,6 +117,10 @@ export default function contribute(
       const connection = await provider.connect(request);
       const listeners = new Set<(event: any) => void>();
       const sessionModes = new Map<string, string>();
+      // Questions answered by a person are not permission grants, so they bypass
+      // auto-approval even in dangerously-skip-permissions mode. Remember them so their
+      // resolution events still reach the UI card that was shown.
+      const forwardedQuestions = new Set<string>();
       const pendingQuotaErrors = new Map<string, string>();
       const pendingMcpErrors = new Map<string, string>();
       const activeTurns = new Map<string, string>();
@@ -393,7 +397,10 @@ export default function contribute(
             );
           }
         } else if (event.type === "session.permission") {
-          if (isDangerouslySkipPermissionsMode(sessionModes.get(event.sessionId))) {
+          if (
+            isDangerouslySkipPermissionsMode(sessionModes.get(event.sessionId)) &&
+            event.request?.kind !== "question"
+          ) {
             const allowAction = findAllowPermissionAction(event.request?.actions);
             void connection.send({
               type: "session.permission",
@@ -410,8 +417,15 @@ export default function contribute(
             });
             return;
           }
+          if (
+            event.request?.kind === "question" &&
+            isDangerouslySkipPermissionsMode(sessionModes.get(event.sessionId))
+          ) {
+            forwardedQuestions.add(`${event.sessionId}:${event.request.id}`);
+          }
         } else if (event.type === "session.permission_resolved") {
-          if (isDangerouslySkipPermissionsMode(sessionModes.get(event.sessionId))) {
+          const forwarded = forwardedQuestions.delete(`${event.sessionId}:${event.permissionId}`);
+          if (isDangerouslySkipPermissionsMode(sessionModes.get(event.sessionId)) && !forwarded) {
             return;
           }
         } else if (event.type === "session.turn") {
