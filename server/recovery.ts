@@ -1,13 +1,12 @@
-import { stripAnsi } from "./mcp.ts";
+import { stripAnsi } from "./mcp-errors.ts";
 
 /**
- * Detects turn failures caused by an ACP session disconnect or missing worker session
- * (e.g. `Session not found`, `Internal error`, transport closed) that can be recovered
- * by reloading the session from its trajectory persistence.
+ * Detects turn failures caused by a missing worker session or a closed ACP transport.
+ * Rebuilding a session after other failures can mask real errors and replay work that
+ * already ran.
  */
 const RECOVERABLE_TURN_FAILURE_PATTERNS: RegExp[] = [
   /Session not found/i,
-  /^Internal error$/i,
   /transport closed/i,
 ];
 

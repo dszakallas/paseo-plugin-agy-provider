@@ -3,11 +3,11 @@
 Use Google's official **Antigravity ACP server** in [Paseo](https://paseo.sh/docs/plugins/providers). This is a community-maintained plugin.
 
 > [!NOTE]
-> **Paseo 0.11 and later include native Antigravity support.** This repo is a maintained fork of
+> **Paseo 0.18.2 or later is required.** This repo is a maintained fork of
 > [3ae3ae/paseo-plugin-agy-provider](https://github.com/3ae3ae/paseo-plugin-agy-provider), and aims to
 > provide an alternative that directly drives the official ACP binary with active-turn steering,
-> multi-source MCP discovery, and system prompt
-> injection. See [DESIGN.md](DESIGN.md) for architecture details.
+> ACP-native system prompts, quota reporting, and the login helper. See [DESIGN.md](DESIGN.md) for
+> architecture details.
 
 ## Installation
 
@@ -68,7 +68,7 @@ Models and modes come from the official server and your account.
 
 ### Modes & permissions
 
-In addition to Antigravity's standard modes (**Default**, **Accept edits**, **Auto**, **Plan**), the plugin provides a **Dangerously skip permissions** mode (also compatible with legacy `yolo` mode):
+In addition to Antigravity's standard modes (**Default**, **Accept edits**, **Auto**, **Plan**), the plugin provides a **Dangerously skip permissions** mode:
 
 - **Default**: Ask before edits and commands, per permission settings.
 - **Accept edits**: Approve file edits in the workspace without asking.
@@ -76,7 +76,7 @@ In addition to Antigravity's standard modes (**Default**, **Accept edits**, **Au
 - **Plan**: Plan carefully before executing a task.
 - **Dangerously skip permissions**: Auto-approve all tool permission requests without prompting.
 
-To enable `--dangerously-skip-permissions` for all sessions at the server process level, set `PASEO_AGY_DANGEROUSLY_SKIP_PERMISSIONS=1` in the daemon's launch environment.
+Paseo's shared ACP policy answers permission requests in this mode only while the session is idle. It never answers question cards.
 
 ```sh
 paseo plugin update agy-provider
@@ -88,25 +88,7 @@ Update the official server separately. Removing the plugin leaves Google's serve
 
 ## MCP servers
 
-MCP servers are loaded the way the `agy` CLI loads them and added to the servers Paseo already passes to the session. Later sources override earlier ones with the same name:
-
-1. `~/.gemini/config/mcp_config.json` (or `$GEMINI_HOME/config/mcp_config.json`)
-2. Servers supplied by Paseo
-3. `.agents/mcp_config.json` (also `.agent`, `_agents`, `_agent`) in each directory from the repository root down to the session's working directory, nearest last. Without a `.git` directory only the working directory is checked.
-
-```json
-{
-  "mcpServers": {
-    "sqlite": { "command": "node", "args": ["server.js"], "env": { "DB": "/data/app.db" } },
-    "remote": { "serverUrl": "https://api.example.com/mcp", "headers": { "Authorization": "Bearer TOKEN" } },
-    "broken": { "command": "flaky", "disabled": true }
-  }
-}
-```
-
-`"disabled": true` removes a server defined at a lower level. Invalid entries and unreadable files are skipped with a warning in `paseo plugin logs agy-provider`. The official server opens the connections; a server that fails to start is the server's concern and does not stop the plugin. Set `"disabled": true` on a server that breaks session startup.
-
-`cwd`, `authProviderType` and `disabledTools` cannot be passed through Paseo and are ignored with a warning. For OAuth servers, authenticate once with the `agy` CLI or Antigravity IDE so the token is stored in `~/.gemini/antigravity/mcp_oauth_tokens.json`, or set an `Authorization` header. The plugin logs a warning when a server with an `oauth` block has no stored token.
+The plugin passes Paseo's session MCP servers to `agy` and leaves the rest to the CLI. Antigravity loads its own user and workspace `mcp_config.json` files, including fields such as `enabledTools`, `disabledTools`, `timeoutSeconds`, and OAuth state. Configure servers with `agy mcp add`, the Antigravity IDE, or the CLI's configuration files.
 
 ## Limitations
 
@@ -120,9 +102,8 @@ MCP servers are loaded the way the `agy` CLI loads them and added to the servers
 | Symptom | Check |
 | --- | --- |
 | Executable not found | Daemon PATH or `PASEO_AGY_ACP_BIN`. |
-| `Internal error` opening a session | Keep the companion executable beside the server; extract the full archive. |
 | `Authentication required` | Use the login action, or check API-key configuration. |
-| Plugin rejected on Paseo 0.11 or earlier | Update to a plugin revision whose manifest requires `>=0.12.0 <1.0.0`; check the client and daemon versions. |
+| Plugin rejected on Paseo 0.18.1 or earlier | Update Paseo to `0.18.2` or later; this plugin requires `>=0.18.2 <1.0.0`. |
 | Plugin rejected on Paseo 1 or later | This plugin requires `<1.0.0`. |
 | No models after login | Reload the plugin; check `paseo provider diagnostic agy`. |
 

@@ -1,4 +1,4 @@
-import { stripAnsi } from "./mcp.ts";
+import { stripAnsi } from "./mcp-errors.ts";
 
 /**
  * Returns true if the message indicates that the user or agent has exhausted

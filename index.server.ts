@@ -2,12 +2,7 @@ import { homedir } from "node:os";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { runAcpProvider } from "@getpaseo/plugin/server/acp";
 import { agyCommand } from "./server/command.ts";
-import {
-  filterViableMcpServers,
-  isMcpInitializationErrorMessage,
-  resolveMcpServers,
-  stripAnsi,
-} from "./server/mcp.ts";
+import { isMcpInitializationErrorMessage, stripAnsi } from "./server/mcp-errors.ts";
 import {
   formatQuotaExceededMessage,
   isQuotaExceededErrorMessage,
@@ -18,25 +13,15 @@ import {
   applyConfigureChanges,
   isRecoverableTurnFailureMessage,
 } from "./server/recovery.ts";
-import { enrichToolCall } from "./server/tools.ts";
-import registerAgyUsageSource from "./server/usage.ts";
 import {
-  AUTO_MODE_ID,
-  DANGEROUSLY_SKIP_PERMISSIONS_MODE_ID,
-  NATIVE_AUTO_APPROVE_BASE_MODE,
+  DANGEROUSLY_SKIP_PERMISSIONS_MODE,
   enrichCatalogModes,
   enrichConfigModes,
-  findAllowPermissionAction,
-  isDangerouslySkipPermissionsMode,
 } from "./server/modes.ts";
+import { agyProviderMetadata } from "./server/status.ts";
+import { antigravityTransformer } from "./server/transformers.ts";
+import registerAgyUsageSource from "./server/usage.ts";
 import { enqueueSteer, installSteerHook, removeSteerHook } from "./server/steer.ts";
-
-// `ProviderInput` is not exported from the package root; session.open is the only shape used here.
-type ProviderInput = {
-  type: string;
-  sessionId?: string;
-  config?: { cwd?: string; systemPrompt?: string; mcpServers?: Record<string, unknown> };
-};
 
 type RebuildState = {
   sessionId: string;
@@ -66,29 +51,6 @@ function promptText(prompt: { input?: { type?: string; content?: unknown } }): s
     .trim();
 }
 
-// Adds the MCP servers agy-cli would load and preflight-checks them so unviable servers
-// never brick the ACP session executor. A failure here must never block the session.
-export async function withMcpServers<T>(input: T): Promise<T> {
-  const open = input as unknown as ProviderInput;
-  if (open?.type !== "session.open" || !open.config) return input;
-  try {
-    const existingNames = new Set(Object.keys(open.config.mcpServers ?? {}));
-    const resolved = resolveMcpServers(open.config.cwd || process.cwd(), open.config.mcpServers);
-    const mcpServers = await filterViableMcpServers(
-      resolved,
-      open.config.cwd || process.cwd(),
-      {
-        existingServerNames: existingNames,
-        warn: (msg) => console.warn(`[agy-provider] ${msg}`),
-      },
-    );
-    return { ...input, config: { ...open.config, mcpServers } };
-  } catch (error) {
-    console.warn(`[agy-provider] Failed to resolve MCP servers: ${(error as Error).message}`);
-    return input;
-  }
-}
-
 export default function contribute(
   server: PluginServerContext,
   createProvider: typeof runAcpProvider = runAcpProvider,
@@ -99,6 +61,33 @@ export default function contribute(
     description: "Google's Antigravity coding agent through its official ACP server",
     icon: "icon.svg",
     command: agyCommand(),
+    acpOptions: {
+      // agy 1.5.14 lists thinking options for the selected model only, and none for Orchestrator.
+      perModelThinkingOptions: true,
+      waitForInitialCommands: true,
+      loadReplayQuietPeriodMs: 200,
+      // Keep a turn open after end_turn while background work continues.
+      deferTurnOnRunningTools: {
+        keepsTurnOpen(toolCall) {
+          const input = toolCall.input;
+          if (typeof input !== "object" || input === null || Array.isArray(input)) return true;
+          if (input.IsDaemon === true) return false;
+
+          // agy leaves recurring schedules in progress after registering them.
+          return !(
+            toolCall.name === "schedule" &&
+            typeof input.CronExpression === "string" &&
+            input.CronExpression.trim().length > 0
+          );
+        },
+      },
+      autoAcceptMode: {
+        mode: DANGEROUSLY_SKIP_PERMISSIONS_MODE,
+        nativeMode: "default",
+        default: false,
+      },
+    },
+    transformers: [antigravityTransformer],
   });
 
   // Steering needs a PreInvocation hook in Antigravity's global config.
@@ -113,36 +102,21 @@ export default function contribute(
 
   server.registerProvider({
     ...provider,
+    ...agyProviderMetadata,
     async connect(request) {
       const connection = await provider.connect(request);
       const listeners = new Set<(event: any) => void>();
       const sessionModes = new Map<string, string>();
-      // Questions answered by a person are not permission grants, so they bypass
-      // auto-approval even in dangerously-skip-permissions mode. Remember them so their
-      // resolution events still reach the UI card that was shown.
-      const forwardedQuestions = new Set<string>();
       const pendingQuotaErrors = new Map<string, string>();
       const pendingMcpErrors = new Map<string, string>();
       const activeTurns = new Map<string, string>();
+      const turnHadToolCalls = new Map<string, boolean>();
       const conversationIds = new Map<string, string>();
-      const pendingSystemPrompts = new Map<string, string>();
-      const prependedSystemPrompts = new Map<string, string>();
       const sessionSnapshots = new Map<string, SessionOpenSnapshot>();
       const lastPrompts = new Map<string, { input: any; retried: boolean }>();
       const rebuildingSessions = new Map<string, RebuildState>();
       const rebuildingByRequestId = new Map<string, RebuildState>();
       const recoveryPromises = new Map<string, Promise<void>>();
-
-      const resolveWireMode = (requestedMode: unknown): string | undefined => {
-        if (typeof requestedMode !== "string" || requestedMode.length === 0) return undefined;
-        if (isDangerouslySkipPermissionsMode(requestedMode)) {
-          return NATIVE_AUTO_APPROVE_BASE_MODE;
-        }
-        if (requestedMode === "auto_edit") {
-          return "accept-edits";
-        }
-        return requestedMode;
-      };
 
       const emit = (event: any) => {
         for (const listener of listeners) listener(event);
@@ -225,13 +199,6 @@ export default function contribute(
               persistence: currentSnapshot.persistence,
               history: "skip",
             } as any;
-            const recoveryWireMode = resolveWireMode(recoveryOpenInput.config?.mode);
-            if (recoveryWireMode !== undefined && recoveryWireMode !== recoveryOpenInput.config?.mode) {
-              recoveryOpenInput.config = {
-                ...recoveryOpenInput.config,
-                mode: recoveryWireMode,
-              };
-            }
             await connection.send(recoveryOpenInput);
             await openPromise;
             cleanupRequestIds();
@@ -384,10 +351,9 @@ export default function contribute(
             event = { ...event, capabilities: [...event.capabilities, "prompt.steer"] };
           }
         } else if (event.type === "session.config") {
-          const currentMode = sessionModes.get(event.sessionId);
           event = {
             ...event,
-            config: enrichConfigModes(event.config, currentMode),
+            config: enrichConfigModes(event.config),
           };
           const snap = sessionSnapshots.get(event.sessionId);
           if (snap && event.config) {
@@ -396,41 +362,10 @@ export default function contribute(
               applyConfigEventSnapshot(snap, event.config),
             );
           }
-        } else if (event.type === "session.permission") {
-          if (
-            isDangerouslySkipPermissionsMode(sessionModes.get(event.sessionId)) &&
-            event.request?.kind !== "question"
-          ) {
-            const allowAction = findAllowPermissionAction(event.request?.actions);
-            void connection.send({
-              type: "session.permission",
-              sessionId: event.sessionId,
-              permissionId: event.request?.id,
-              response: {
-                behavior: "allow",
-                ...(allowAction?.id !== undefined ? { selectedActionId: allowAction.id } : {}),
-              },
-            }).catch((error) => {
-              console.warn(
-                `[agy-provider] Failed to auto-approve permission ${event.request?.id}: ${(error as Error).message}`,
-              );
-            });
-            return;
-          }
-          if (
-            event.request?.kind === "question" &&
-            isDangerouslySkipPermissionsMode(sessionModes.get(event.sessionId))
-          ) {
-            forwardedQuestions.add(`${event.sessionId}:${event.request.id}`);
-          }
-        } else if (event.type === "session.permission_resolved") {
-          const forwarded = forwardedQuestions.delete(`${event.sessionId}:${event.permissionId}`);
-          if (isDangerouslySkipPermissionsMode(sessionModes.get(event.sessionId)) && !forwarded) {
-            return;
-          }
         } else if (event.type === "session.turn") {
           if (event.state === "started") {
             activeTurns.set(event.sessionId, event.turnId);
+            turnHadToolCalls.set(event.sessionId, false);
             pendingQuotaErrors.delete(event.sessionId);
             pendingMcpErrors.delete(event.sessionId);
           } else {
@@ -446,8 +381,14 @@ export default function contribute(
               const fallbackError =
                 event.error?.message ??
                 "Agent session was lost and could not be recovered.";
+              // Replaying after tools ran can duplicate shell commands and file edits.
+              const canReplay =
+                turnHadToolCalls.get(event.sessionId) !== true &&
+                lastPrompt &&
+                !lastPrompt.retried &&
+                snapshot?.persistence;
 
-              if (lastPrompt && !lastPrompt.retried && snapshot?.persistence) {
+              if (canReplay) {
                 lastPrompt.retried = true;
                 console.warn(
                   `[agy-provider] Recovering failed ACP session ${event.sessionId} and replaying turn (${fallbackError})`,
@@ -474,6 +415,8 @@ export default function contribute(
               }
               return;
             }
+
+            turnHadToolCalls.delete(event.sessionId);
 
             if (event.state === "completed" || event.state === "canceled") {
               const pendingQuota = pendingQuotaErrors.get(event.sessionId);
@@ -536,41 +479,13 @@ export default function contribute(
           pendingQuotaErrors.delete(event.sessionId);
           pendingMcpErrors.delete(event.sessionId);
           activeTurns.delete(event.sessionId);
+          turnHadToolCalls.delete(event.sessionId);
           conversationIds.delete(event.sessionId);
-          pendingSystemPrompts.delete(event.sessionId);
-          prependedSystemPrompts.delete(event.sessionId);
           sessionSnapshots.delete(event.sessionId);
           lastPrompts.delete(event.sessionId);
         } else if (event.type === "timeline.item") {
-          if (event.item?.type === "tool_call") {
-            event = {
-              ...event,
-              item: enrichToolCall(event.item),
-            };
-          } else if (event.item?.type === "user_message") {
-            const prepended = prependedSystemPrompts.get(event.sessionId);
-            if (prepended && typeof event.item.text === "string") {
-              const prefix = `${prepended}\n\n`;
-              if (event.item.text.startsWith(prefix)) {
-                prependedSystemPrompts.delete(event.sessionId);
-                event = {
-                  ...event,
-                  item: {
-                    ...event.item,
-                    text: event.item.text.slice(prefix.length),
-                  },
-                };
-              } else if (event.item.text === prepended) {
-                prependedSystemPrompts.delete(event.sessionId);
-                event = {
-                  ...event,
-                  item: {
-                    ...event.item,
-                    text: "",
-                  },
-                };
-              }
-            }
+          if (event.item?.type === "tool_call" && activeTurns.has(event.sessionId)) {
+            turnHadToolCalls.set(event.sessionId, true);
           } else if (
             event.item?.type === "assistant_message" ||
             event.item?.type === "reasoning"
@@ -606,6 +521,14 @@ export default function contribute(
         ...connection,
         capabilities,
         async send(input: any) {
+          const previousSnapshot =
+            typeof input?.sessionId === "string"
+              ? sessionSnapshots.get(input.sessionId)
+              : undefined;
+          const previousMode =
+            typeof input?.sessionId === "string"
+              ? sessionModes.get(input.sessionId)
+              : undefined;
           if (typeof input?.sessionId === "string") {
             const activeRecovery = recoveryPromises.get(input.sessionId);
             if (activeRecovery) {
@@ -613,66 +536,24 @@ export default function contribute(
             }
           }
           if (input?.type === "session.open") {
-            const systemPrompt = input.config?.systemPrompt;
-            if (typeof systemPrompt === "string" && systemPrompt.trim().length > 0) {
-              pendingSystemPrompts.set(input.sessionId, systemPrompt.trim());
-            }
-            const requestedMode = input.config?.mode;
-            const normalizedMode =
-              isDangerouslySkipPermissionsMode(requestedMode)
-                ? DANGEROUSLY_SKIP_PERMISSIONS_MODE_ID
-                : requestedMode === "auto_edit"
-                ? "accept-edits"
-                : requestedMode;
-            if (typeof normalizedMode === "string" && normalizedMode.length > 0) {
-              sessionModes.set(input.sessionId, normalizedMode);
-            }
-            const wireMode = resolveWireMode(requestedMode);
-            if (wireMode !== undefined && wireMode !== requestedMode) {
-              input = {
-                ...input,
-                config: {
-                  ...input.config,
-                  mode: wireMode,
-                },
-              };
+            const mode = input.config?.mode;
+            if (typeof mode === "string" && mode.length > 0) {
+              sessionModes.set(input.sessionId, mode);
             }
           }
           if (input?.type === "session.configure" && typeof input.sessionId === "string") {
             if (input.changes && "mode" in input.changes) {
-              const requestedMode = input.changes.mode;
-              const normalizedMode =
-                isDangerouslySkipPermissionsMode(requestedMode)
-                  ? DANGEROUSLY_SKIP_PERMISSIONS_MODE_ID
-                  : requestedMode === "auto_edit"
-                  ? "accept-edits"
-                  : requestedMode;
-              if (typeof normalizedMode === "string" && normalizedMode.length > 0) {
-                sessionModes.set(input.sessionId, normalizedMode);
-              } else if (requestedMode === null) {
+              if (typeof input.changes.mode === "string" && input.changes.mode.length > 0) {
+                sessionModes.set(input.sessionId, input.changes.mode);
+              } else if (input.changes.mode === null) {
                 sessionModes.delete(input.sessionId);
-              }
-              const wireMode = resolveWireMode(requestedMode);
-              if (wireMode !== undefined && wireMode !== requestedMode) {
-                input = {
-                  ...input,
-                  changes: {
-                    ...input.changes,
-                    mode: wireMode,
-                  },
-                };
               }
             }
             const snap = sessionSnapshots.get(input.sessionId);
             if (snap) {
-              const recordedMode = sessionModes.get(input.sessionId);
-              const snapshotChanges =
-                recordedMode !== undefined && input.changes && "mode" in input.changes
-                  ? { ...input.changes, mode: recordedMode }
-                  : input.changes;
               sessionSnapshots.set(
                 input.sessionId,
-                applyConfigureChanges(snap, snapshotChanges),
+                applyConfigureChanges(snap, input.changes),
               );
             }
           }
@@ -680,10 +561,9 @@ export default function contribute(
             const turnId = activeTurns.get(input.sessionId);
             const text = promptText(input.prompt);
             if (turnId && text !== "") {
-              // Steering path: Antigravity only reads input between turns, so the
-              // message is queued for the PreInvocation hook (see server/steer.ts)
-              // rather than forwarded as another ACP prompt. Forwarding it would
-              // make the ACP adapter interrupt the active turn and start a new one.
+              // Paseo's ACP adapter interrupts the active turn for a second
+              // prompt, so queue the message for the PreInvocation hook (see
+              // server/steer.ts) instead of forwarding it as another prompt.
               enqueueSteer(conversationIds.get(input.sessionId) ?? input.sessionId, text);
               emit({
                 type: "timeline.item",
@@ -707,71 +587,36 @@ export default function contribute(
             // degrade to a normal prompt so the message is never dropped.
             input = { ...input, prompt: { ...input.prompt, delivery: "auto" } };
           }
-          if (input?.type === "session.prompt") {
-            const systemPrompt = pendingSystemPrompts.get(input.sessionId);
-            if (systemPrompt) {
-              pendingSystemPrompts.delete(input.sessionId);
-              prependedSystemPrompts.set(input.sessionId, systemPrompt);
-              if (input.prompt?.input?.type === "message" && Array.isArray(input.prompt.input.content)) {
-                const content = input.prompt.input.content;
-                const firstTextIndex = content.findIndex(
-                  (part: any) => part && typeof part === "object" && part.type === "text",
-                );
-                if (firstTextIndex >= 0) {
-                  input = {
-                    ...input,
-                    prompt: {
-                      ...input.prompt,
-                      input: {
-                        ...input.prompt.input,
-                        content: content.map((part: any, i: number) =>
-                          i === firstTextIndex
-                            ? { ...part, text: `${systemPrompt}\n\n${part.text}` }
-                            : part,
-                        ),
-                      },
-                    },
-                  };
-                } else {
-                  input = {
-                    ...input,
-                    prompt: {
-                      ...input.prompt,
-                      input: {
-                        ...input.prompt.input,
-                        content: [{ type: "text", text: systemPrompt }, ...content],
-                      },
-                    },
-                  };
-                }
-              }
-            }
-            if (typeof input.sessionId === "string") {
-              lastPrompts.set(input.sessionId, { input, retried: false });
-            }
+          if (input?.type === "session.prompt" && typeof input.sessionId === "string") {
+            lastPrompts.set(input.sessionId, { input, retried: false });
           }
           if ((input?.type === "catalog" || input?.type === "sessions") && (!input.cwd || input.cwd === "/")) {
             input = { ...input, cwd: homedir() };
           }
-          const resolvedInput = await withMcpServers(input);
-          if (resolvedInput?.type === "session.open" && typeof resolvedInput.sessionId === "string") {
-            const recordedMode = sessionModes.get(resolvedInput.sessionId);
+          if (input?.type === "session.open" && typeof input.sessionId === "string") {
+            const mode = sessionModes.get(input.sessionId);
             const snapshotOpenInput =
-              recordedMode !== undefined && resolvedInput.config
-                ? {
-                    ...resolvedInput,
-                    config: {
-                      ...resolvedInput.config,
-                      mode: recordedMode,
-                    },
-                  }
-                : resolvedInput;
-            sessionSnapshots.set(resolvedInput.sessionId, {
+              mode !== undefined && input.config
+                ? { ...input, config: { ...input.config, mode } }
+                : input;
+            sessionSnapshots.set(input.sessionId, {
               openInput: snapshotOpenInput as Record<string, any>,
-              persistence: (resolvedInput as any).persistence,
+              persistence: (input as any).persistence,
             });
           }
-          return connection.send(resolvedInput);
+          try {
+            return await connection.send(input);
+          } catch (error) {
+            // Core rejects mode changes during an active turn. Keep the saved
+            // session state in sync with what actually applied.
+            if (typeof input?.sessionId === "string") {
+              if (previousSnapshot) sessionSnapshots.set(input.sessionId, previousSnapshot);
+              else sessionSnapshots.delete(input.sessionId);
+              if (previousMode !== undefined) sessionModes.set(input.sessionId, previousMode);
+              else sessionModes.delete(input.sessionId);
+            }
+            throw error;
+          }
         },
         onEvent(listener: any) {
           listeners.add(listener);
