@@ -5,12 +5,12 @@ import path from "node:path";
 /**
  * Steering for Antigravity conversations.
  *
- * Antigravity reads input only between turns, so a message sent while the agent
- * is working cannot be written to its stdin. What it does support is lifecycle
- * hooks: `PreInvocation` handlers run before every model call and may return
- * `injectSteps: [{ userMessage }]`. An injected user message joins the running
- * conversation and the agent sees it on the next invocation, which is exactly
- * the mid-turn steering behavior we want.
+ * Paseo's shared ACP adapter interrupts the running turn when a second prompt
+ * arrives, so a steer message cannot use the normal prompt path. What agy does
+ * support is lifecycle hooks: `PreInvocation` handlers run before every model
+ * call and may return `injectSteps: [{ userMessage }]`. An injected user message
+ * joins the running conversation and the agent sees it on the next invocation,
+ * which is the mid-turn steering behavior we want.
  *
  * The pipeline:
  *

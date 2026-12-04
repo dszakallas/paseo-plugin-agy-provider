@@ -28,7 +28,7 @@ function isolateGeminiHome(t: { after(fn: () => void): void }): void {
 
 test("isRecoverableTurnFailureMessage detects recoverable turn failures", () => {
   assert.equal(isRecoverableTurnFailureMessage("Session not found: 60ea57ec"), true);
-  assert.equal(isRecoverableTurnFailureMessage("Internal error"), true);
+  assert.equal(isRecoverableTurnFailureMessage("Internal error"), false);
   assert.equal(isRecoverableTurnFailureMessage("ACP transport closed unexpectedly"), true);
   assert.equal(isRecoverableTurnFailureMessage("Permission denied"), false);
   assert.equal(isRecoverableTurnFailureMessage("User cancelled turn"), false);
@@ -67,9 +67,9 @@ test("applyConfigureChanges and applyConfigEventSnapshot preserve active session
 
   const afterSnapshot = applyConfigEventSnapshot(afterConfigure, {
     model: "gemini-4-argon",
-    mode: "yolo",
+    mode: "dangerously-skip-permissions",
   });
-  assert.equal(afterSnapshot.openInput.config.mode, "yolo");
+  assert.equal(afterSnapshot.openInput.config.mode, "dangerously-skip-permissions");
 });
 
 test("contributeServer transparently rebuilds the ACP session and replays the turn on connection loss", async (t) => {
@@ -266,6 +266,129 @@ test("contributeServer transparently rebuilds the ACP session and replays the tu
       "timeline.item:assistant_message:Recovered and completed review.",
       "session.turn:completed",
     ],
+  );
+});
+
+test("does not replay a turn that already ran tool calls", async (t) => {
+  isolateGeminiHome(t);
+  let eventCallback: ((event: unknown) => void) | undefined;
+  const sentInputs: any[] = [];
+  let promptAttempt = 0;
+
+  const connection = {
+    capabilities: ["prompt.message", "session.persistence"],
+    send: async (input: any) => {
+      sentInputs.push(input);
+      if (input.type === "session.open") {
+        eventCallback!({
+          type: "session.opened",
+          requestId: input.requestId,
+          sessionId: input.sessionId,
+          capabilities: ["prompt.message", "session.persistence"],
+          restoration: "core",
+          persistence: { version: 1, data: { sessionId: "native-tools" } },
+          cwd: input.config.cwd,
+        });
+        eventCallback!({
+          type: "session.ready",
+          requestId: input.requestId,
+          sessionId: input.sessionId,
+        });
+        return;
+      }
+      if (input.type === "session.close") {
+        eventCallback!({
+          type: "session.closed",
+          sessionId: input.sessionId,
+        });
+        eventCallback!({
+          type: "request.completed",
+          requestId: input.requestId,
+        });
+        return;
+      }
+      if (input.type === "session.prompt") {
+        promptAttempt++;
+        const turnId = `acp:${input.prompt.clientMessageId}`;
+        eventCallback!({
+          type: "session.turn",
+          sessionId: input.sessionId,
+          turnId,
+          state: "started",
+        });
+        eventCallback!({
+          type: "timeline.item",
+          sessionId: input.sessionId,
+          item: {
+            type: "tool_call",
+            id: "call-1",
+            callId: "call-1",
+            name: "run_command",
+            status: "completed",
+            detail: { type: "shell", command: "npm test", output: "ok", exitCode: 0 },
+          },
+        });
+        eventCallback!({
+          type: "session.turn",
+          sessionId: input.sessionId,
+          turnId,
+          state: "failed",
+          error: { message: "Session not found: native-tools" },
+        });
+      }
+    },
+    onEvent: (cb: (event: unknown) => void) => {
+      eventCallback = cb;
+      return () => {};
+    },
+    close: async () => {},
+  };
+
+  let registered: any;
+  contributeServer(
+    {
+      registerProvider: (p: any) => void (registered = p),
+      before: () => () => {},
+      handle: () => {},
+      registerUsageSource: () => {},
+    } as unknown as PluginServerContext,
+    (() => ({ id: "agy", label: "x", connect: async () => connection })) as any,
+  );
+
+  const conn = await registered.connect({ versions: [1], capabilities: [] });
+  const received: any[] = [];
+  conn.onEvent((event: any) => received.push(event));
+
+  await conn.send({
+    type: "session.open",
+    requestId: "open-1",
+    sessionId: "sess-tools",
+    config: { cwd: "/tmp", env: {}, mcpServers: {}, mode: "default", settings: {}, persist: true },
+    history: "replay",
+  });
+  await conn.send({
+    type: "session.prompt",
+    sessionId: "sess-tools",
+    prompt: {
+      clientMessageId: "msg-1",
+      delivery: "auto",
+      input: { type: "message", content: [{ type: "text", text: "run tests" }] },
+    },
+  });
+
+  await new Promise((resolve) => setTimeout(resolve, 30));
+
+  assert.equal(promptAttempt, 1, "Prompt must not be replayed after tools ran");
+  assert.equal(
+    sentInputs.some((input) => input.type === "session.open" && input.requestId !== "open-1"),
+    true,
+    "The session should still be rebuilt without replaying",
+  );
+  assert.equal(
+    received.some(
+      (event) => event.type === "session.turn" && event.state === "failed",
+    ),
+    true,
   );
 });
 
