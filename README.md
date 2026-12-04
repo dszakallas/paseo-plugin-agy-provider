@@ -88,7 +88,25 @@ Update the official server separately. Removing the plugin leaves Google's serve
 
 ## MCP servers
 
-The plugin passes Paseo's session MCP servers to `agy` and leaves the rest to the CLI. Antigravity loads its own user and workspace `mcp_config.json` files, including fields such as `enabledTools`, `disabledTools`, `timeoutSeconds`, and OAuth state. Configure servers with `agy mcp add`, the Antigravity IDE, or the CLI's configuration files.
+MCP servers are loaded the way the `agy` CLI loads them and added to the servers Paseo already passes to the session. Later sources override earlier ones with the same name:
+
+1. `~/.gemini/antigravity-cli/mcp_config.json`, `~/.gemini/config/mcp_config.json`, or the legacy `~/.gemini/mcp_config.json` (under `$GEMINI_HOME` when set)
+2. Servers supplied by Paseo
+3. `.agents/mcp_config.json` (also `.agent`, `_agents`, `_agent`) in each directory from the repository root down to the session's working directory, nearest last. Without a `.git` directory only the working directory is checked.
+
+```json
+{
+  "mcpServers": {
+    "sqlite": { "command": "node", "args": ["server.js"], "env": { "DB": "/data/app.db" } },
+    "remote": { "serverUrl": "https://api.example.com/mcp", "headers": { "Authorization": "Bearer TOKEN" } },
+    "broken": { "command": "flaky", "disabled": true }
+  }
+}
+```
+
+`"disabled": true` removes a server defined at a lower level. Invalid entries and unreadable files are skipped with a warning in `paseo plugin logs agy-provider`. The official server opens the connections; a server that fails to start is the server's concern and does not stop the plugin. Set `"disabled": true` on a server that breaks session startup.
+
+`cwd`, `authProviderType` and `disabledTools` cannot be passed through Paseo and are ignored with a warning. For OAuth servers, authenticate once with the `agy` CLI or Antigravity IDE so the token is stored in `~/.gemini/antigravity/mcp_oauth_tokens.json`, or set an `Authorization` header. The plugin logs a warning when a server with an `oauth` block has no stored token.
 
 ## Limitations
 

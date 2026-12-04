@@ -9,8 +9,8 @@ persistence. The plugin adds Antigravity-specific policy and presentation.
 
 `index.server.ts` registers the provider and wraps its connection:
 
-- `send` records session config for recovery and intercepts steering prompts
-  while a turn is active.
+- `send` resolves MCP servers, records session config for recovery, and
+  intercepts steering prompts while a turn is active.
 - `onEvent` rewrites quota and MCP initialization failures, forwards steering
   results, and tracks tool activity for recovery decisions.
 - The wrapper never answers permission requests. Paseo's shared ACP policy does
@@ -68,6 +68,23 @@ turn. The wrapper detects the known messages, suppresses the raw text, and
 converts the completed turn into a `quota_exhausted` failure with a cleaned
 message.
 
+### MCP configuration discovery
+
+Antigravity stores MCP servers outside the ACP session, so the plugin resolves
+them before `session.open`:
+
+1. Global `~/.gemini/antigravity-cli/mcp_config.json`,
+   `~/.gemini/config/mcp_config.json`, or the legacy `~/.gemini/mcp_config.json`
+   (substitute `$GEMINI_HOME` when set).
+2. Servers supplied by Paseo.
+3. Workspace `.agents/mcp_config.json` files from the repository root down to
+   the session working directory, with the nearest file winning.
+
+`server/mcp.ts` merges the sources, handles `"disabled": true`, and probes each
+new server before passing it to ACP. A failing stdio command or unreachable HTTP
+endpoint is dropped with a warning so one broken server does not abort the
+session.
+
 ### MCP initialization failures
 
 Antigravity streams MCP startup errors into the assistant transcript. The
@@ -90,8 +107,6 @@ use the daemon user's home directory.
 
 ## Deliberately removed
 
-- Loading, merging, and probing `agy` MCP configuration files. Antigravity loads
-  its own configuration; the plugin passes only Paseo's session servers.
 - Prepending the system prompt to the first user message and stripping it from
   replayed history. The ACP metadata path replaces it.
 - Legacy mode aliases (`yolo`, `auto_edit`), the process-wide
@@ -106,6 +121,7 @@ use the daemon user's home directory.
 ## Tests
 
 `npm test` runs the node test suites for command resolution, status probing,
-transformers, tool mapping, quota parsing, steering, recovery, modes, and usage.
+transformers, tool mapping, MCP discovery and preflight, quota parsing,
+steering, recovery, modes, and usage.
 `npm run typecheck` checks the plugin against the pinned `@getpaseo/plugin`
 version.

@@ -1,4 +1,4 @@
-import { stripAnsi } from "./mcp-errors.ts";
+import { stripAnsi } from "./mcp.ts";
 
 /**
  * Detects turn failures caused by a missing worker session or a closed ACP transport.

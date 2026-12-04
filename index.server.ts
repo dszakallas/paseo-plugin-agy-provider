@@ -2,7 +2,12 @@ import { homedir } from "node:os";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { runAcpProvider } from "@getpaseo/plugin/server/acp";
 import { agyCommand } from "./server/command.ts";
-import { isMcpInitializationErrorMessage, stripAnsi } from "./server/mcp-errors.ts";
+import {
+  filterViableMcpServers,
+  isMcpInitializationErrorMessage,
+  resolveMcpServers,
+  stripAnsi,
+} from "./server/mcp.ts";
 import {
   formatQuotaExceededMessage,
   isQuotaExceededErrorMessage,
@@ -22,6 +27,13 @@ import { agyProviderMetadata } from "./server/status.ts";
 import { antigravityTransformer } from "./server/transformers.ts";
 import registerAgyUsageSource from "./server/usage.ts";
 import { enqueueSteer, installSteerHook, removeSteerHook } from "./server/steer.ts";
+
+// `ProviderInput` is not exported from the package root; session.open is the only shape used here.
+type ProviderInput = {
+  type: string;
+  sessionId?: string;
+  config?: { cwd?: string; systemPrompt?: string; mcpServers?: Record<string, unknown> };
+};
 
 type RebuildState = {
   sessionId: string;
@@ -49,6 +61,29 @@ function promptText(prompt: { input?: { type?: string; content?: unknown } }): s
     .map((part) => part.text)
     .join("\n")
     .trim();
+}
+
+// Adds the MCP servers agy-cli would load and preflight-checks them so unviable servers
+// never brick the ACP session executor. A failure here must never block the session.
+export async function withMcpServers<T>(input: T): Promise<T> {
+  const open = input as unknown as ProviderInput;
+  if (open?.type !== "session.open" || !open.config) return input;
+  try {
+    const existingNames = new Set(Object.keys(open.config.mcpServers ?? {}));
+    const resolved = resolveMcpServers(open.config.cwd || process.cwd(), open.config.mcpServers);
+    const mcpServers = await filterViableMcpServers(
+      resolved,
+      open.config.cwd || process.cwd(),
+      {
+        existingServerNames: existingNames,
+        warn: (msg) => console.warn(`[agy-provider] ${msg}`),
+      },
+    );
+    return { ...input, config: { ...open.config, mcpServers } };
+  } catch (error) {
+    console.warn(`[agy-provider] Failed to resolve MCP servers: ${(error as Error).message}`);
+    return input;
+  }
 }
 
 export default function contribute(
@@ -593,19 +628,20 @@ export default function contribute(
           if ((input?.type === "catalog" || input?.type === "sessions") && (!input.cwd || input.cwd === "/")) {
             input = { ...input, cwd: homedir() };
           }
-          if (input?.type === "session.open" && typeof input.sessionId === "string") {
-            const mode = sessionModes.get(input.sessionId);
+          const resolvedInput = await withMcpServers(input);
+          if (resolvedInput?.type === "session.open" && typeof resolvedInput.sessionId === "string") {
+            const mode = sessionModes.get(resolvedInput.sessionId);
             const snapshotOpenInput =
-              mode !== undefined && input.config
-                ? { ...input, config: { ...input.config, mode } }
-                : input;
-            sessionSnapshots.set(input.sessionId, {
+              mode !== undefined && resolvedInput.config
+                ? { ...resolvedInput, config: { ...resolvedInput.config, mode } }
+                : resolvedInput;
+            sessionSnapshots.set(resolvedInput.sessionId, {
               openInput: snapshotOpenInput as Record<string, any>,
-              persistence: (input as any).persistence,
+              persistence: (resolvedInput as any).persistence,
             });
           }
           try {
-            return await connection.send(input);
+            return await connection.send(resolvedInput);
           } catch (error) {
             // Core rejects mode changes during an active turn. Keep the saved
             // session state in sync with what actually applied.
